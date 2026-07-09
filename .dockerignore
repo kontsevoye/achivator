@@ -1,0 +1,7 @@
+.git
+.github
+result
+bin
+dist
+tmp
+*.log
