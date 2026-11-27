@@ -17,6 +17,8 @@ import (
 
 const sendProgressWorkerCount = 5
 
+type startSendingMsg struct{}
+
 type sendAchievementResult struct {
 	achievement parser.Achievement
 	response    portalapi.SendResult
@@ -82,11 +84,14 @@ func newSendModel(ctx context.Context, cfg config.Config, achievements []parser.
 }
 
 func (m sendModel) Init() tea.Cmd {
-	return m.startMoreSends()
+	return func() tea.Msg { return startSendingMsg{} }
 }
 
 func (m sendModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case startSendingMsg:
+		cmd := m.startMoreSends()
+		return m, cmd
 	case tea.WindowSizeMsg:
 		m.progress.Width = max(20, msg.Width-12)
 		m.viewport.Width = max(20, msg.Width-4)
@@ -105,7 +110,8 @@ func (m sendModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		return m, m.startMoreSends()
+		cmd := m.startMoreSends()
+		return m, cmd
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c":
@@ -194,7 +200,7 @@ func (m *sendModel) appendLog(result sendAchievementResult) {
 	if result.err != nil {
 		line = fmt.Sprintf("#%d failed: %v", result.achievement.ID, result.err)
 	} else if result.response.StatusCode != http.StatusOK || !result.response.Status {
-		line = fmt.Sprintf("#%d failed: %s", result.achievement.ID, result.response.Title)
+		line = strings.TrimSpace(fmt.Sprintf("#%d failed: HTTP %d %s", result.achievement.ID, result.response.StatusCode, result.response.Title))
 	}
 
 	m.logLines = append(m.logLines, line)

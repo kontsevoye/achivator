@@ -3,6 +3,7 @@ package portalapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -18,14 +19,16 @@ func TestLoadAchievementsBuildsExpectedRequest(t *testing.T) {
 		if r.Method != http.MethodGet {
 			t.Fatalf("Method = %s, want GET", r.Method)
 		}
-		if r.URL.Path != "/achievesAjax/dockPopup/" {
+		if r.URL.Path != "/team/achievesAjax/dockPopup/" {
 			t.Fatalf("Path = %s, want dockPopup path", r.URL.Path)
 		}
 		if r.URL.Query().Get("staff_id") != "1000001" ||
 			r.URL.Query().Get("_ajax") != "1" {
 			t.Fatalf("Query = %s, want staff_id/_ajax", r.URL.RawQuery)
 		}
-		assertQueryParamAbsent(t, r, "company_id")
+		if got := r.URL.Query().Get("company_id"); got != "27" {
+			t.Fatalf("company_id = %q, want 27 from cookie", got)
+		}
 		assertQueryParamAbsent(t, r, "search_id")
 		assertSharedHeaders(t, r)
 
@@ -55,7 +58,40 @@ func TestLoadAchievementsBuildsExpectedRequest(t *testing.T) {
 	}
 }
 
-func TestLoadAchievementsReturnsReadableErrorForExpiredSessionHTML(t *testing.T) {
+func TestLoadAchievementsAcceptsJSONWithHTMLContentType(t *testing.T) {
+	client := NewClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return htmlResponse(http.StatusOK, `{"status":true,"html":"<div class='achieves-dock-item' data-id='42'></div>"}`), nil
+	})})
+
+	got, err := client.LoadAchievements(context.Background(), testConfig())
+	if err != nil || !strings.Contains(got.HTML, "achieves-dock-item") {
+		t.Fatalf("LoadAchievements = %+v, %v; want the popup", got, err)
+	}
+}
+
+func TestLoadAchievementsDistinguishesHTTPFailures(t *testing.T) {
+	for _, tc := range []struct {
+		code    int
+		want    string
+		expired bool
+	}{
+		{http.StatusUnauthorized, "401", true},
+		{http.StatusForbidden, "403", false},
+		{http.StatusNotFound, "404", false},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			client := NewClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return htmlResponse(tc.code, "<html>error</html>"), nil
+			})})
+			_, err := client.LoadAchievements(context.Background(), testConfig())
+			if err == nil || !strings.Contains(err.Error(), tc.want) || errors.Is(err, ErrSessionExpired) != tc.expired {
+				t.Fatalf("LoadAchievements error = %v, want HTTP %d, expired=%t", err, tc.code, tc.expired)
+			}
+		})
+	}
+}
+
+func TestLoadAchievementsReturnsReadableErrorForHTML(t *testing.T) {
 	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return htmlResponse(http.StatusOK, `<!doctype html><html><body>login</body></html>`), nil
 	})}
@@ -66,7 +102,7 @@ func TestLoadAchievementsReturnsReadableErrorForExpiredSessionHTML(t *testing.T)
 	if err == nil {
 		t.Fatal("LoadAchievements returned nil error")
 	}
-	if !strings.Contains(err.Error(), "session expired") ||
+	if errors.Is(err, ErrSessionExpired) || !strings.Contains(err.Error(), "HTML") ||
 		!strings.Contains(err.Error(), "--cookie") ||
 		!strings.Contains(err.Error(), "--simpleToken") {
 		t.Fatalf("Error = %q, want readable expired session message", err)
@@ -130,7 +166,7 @@ func TestSendAchievementBuildsExpectedRequest(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("Method = %s, want POST", r.Method)
 		}
-		if r.URL.Path != "/achievesAjax/dock/" {
+		if r.URL.Path != "/team/achievesAjax/dock/" {
 			t.Fatalf("Path = %s, want dock path", r.URL.Path)
 		}
 		if contentType := r.Header.Get("Content-Type"); contentType != "application/x-www-form-urlencoded" {
@@ -161,6 +197,16 @@ func TestSendAchievementBuildsExpectedRequest(t *testing.T) {
 	}
 	if strings.TrimSpace(string(result.RawBody)) != `{"status":true,"title":"OK"}` {
 		t.Fatalf("RawBody = %q, want raw JSON response", string(result.RawBody))
+	}
+}
+
+func TestSendAchievementReadsPortalErrorTitle(t *testing.T) {
+	client := NewClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusNotFound, `{"error":{"code":404,"title":"Страница не найдена"}}`), nil
+	})})
+	result, err := client.SendAchievement(context.Background(), testConfig(), 42)
+	if err != nil || result.StatusCode != 404 || result.Title != "Страница не найдена" || result.Status {
+		t.Fatalf("unexpected failure result: %+v, err = %v", result, err)
 	}
 }
 
@@ -207,7 +253,7 @@ func assertSharedHeaders(t *testing.T, r *http.Request) {
 	if r.Header.Get("X-Simple-Token") != "token" {
 		t.Fatalf("X-Simple-Token = %q, want token", r.Header.Get("X-Simple-Token"))
 	}
-	if r.Header.Get("Cookie") != "s_company_id=4; cookie=value" {
+	if r.Header.Get("Cookie") != "s_company_id=27; cookie=value" {
 		t.Fatalf("Cookie = %q, want original cookie with company id", r.Header.Get("Cookie"))
 	}
 }
@@ -230,7 +276,7 @@ func assertSearchHeaders(t *testing.T, r *http.Request) {
 	if r.Header.Get("X-Simple-Token") != "token" {
 		t.Fatalf("X-Simple-Token = %q, want token", r.Header.Get("X-Simple-Token"))
 	}
-	if r.Header.Get("Cookie") != "s_company_id=4; cookie=value" {
+	if r.Header.Get("Cookie") != "s_company_id=27; cookie=value" {
 		t.Fatalf("Cookie = %q, want original cookie with company id", r.Header.Get("Cookie"))
 	}
 }
@@ -247,7 +293,7 @@ func testConfig() config.Config {
 	return config.Config{
 		UserID:      1000001,
 		SimpleToken: "token",
-		Cookie:      "s_company_id=4; cookie=value",
+		Cookie:      "s_company_id=27; cookie=value",
 		BaseURL:     "https://example.com",
 	}
 }

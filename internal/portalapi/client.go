@@ -56,20 +56,22 @@ func DefaultHTTPClient() *http.Client {
 }
 
 func (c *Client) LoadAchievements(ctx context.Context, cfg config.Config) (AchievementsResponse, error) {
-	endpoint, err := c.resolve(cfg, "/achievesAjax/dockPopup/")
+	endpoint, err := c.resolve(cfg, "/team/achievesAjax/dockPopup/")
 	if err != nil {
 		return AchievementsResponse{}, err
 	}
-	query := endpoint.Query()
-	query.Set("staff_id", strconv.Itoa(cfg.UserID))
-	query.Set("_ajax", "1")
-	endpoint.RawQuery = query.Encode()
-
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return AchievementsResponse{}, fmt.Errorf("build achievements request: %w", err)
 	}
 	applySharedHeaders(request, cfg)
+	query := request.URL.Query()
+	query.Set("staff_id", strconv.Itoa(cfg.UserID))
+	query.Set("_ajax", "1")
+	if company, err := request.Cookie("s_company_id"); err == nil && company.Value != "" {
+		query.Set("company_id", company.Value)
+	}
+	request.URL.RawQuery = query.Encode()
 
 	response, err := c.httpClient.Do(request)
 	if err != nil {
@@ -150,7 +152,7 @@ func (c *Client) SendAchievement(ctx context.Context, cfg config.Config, achieve
 	form.Set("achieve_id", strconv.Itoa(achievementID))
 	form.Set("_ajax", "1")
 
-	endpoint, err := c.resolve(cfg, "/achievesAjax/dock/")
+	endpoint, err := c.resolve(cfg, "/team/achievesAjax/dock/")
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -180,6 +182,9 @@ func (c *Client) SendAchievement(ctx context.Context, cfg config.Config, achieve
 	var decoded struct {
 		Status bool   `json:"status"`
 		Title  string `json:"title"`
+		Error  struct {
+			Title string `json:"title"`
+		} `json:"error"`
 	}
 	if err := decodeJSONResponse(response, body, &decoded); err != nil {
 		if errors.Is(err, ErrSessionExpired) {
@@ -188,6 +193,9 @@ func (c *Client) SendAchievement(ctx context.Context, cfg config.Config, achieve
 		return SendResult{}, fmt.Errorf("decode send achievement #%d response: %w", achievementID, err)
 	}
 
+	if decoded.Title == "" {
+		decoded.Title = decoded.Error.Title
+	}
 	return SendResult{
 		StatusCode: response.StatusCode,
 		Status:     decoded.Status,
@@ -215,26 +223,24 @@ func (c *Client) resolve(cfg config.Config, path string) (*url.URL, error) {
 }
 
 func decodeJSONResponse(response *http.Response, body []byte, target any) error {
-	if looksLikeExpiredSession(response, body) {
-		return fmt.Errorf("%w: refresh --cookie and --simpleToken", ErrSessionExpired)
+	switch response.StatusCode {
+	case http.StatusUnauthorized:
+		return fmt.Errorf("HTTP 401 Unauthorized: %w: refresh --cookie and --simpleToken", ErrSessionExpired)
+	case http.StatusForbidden:
+		return fmt.Errorf("HTTP 403 Forbidden: portal denied access")
 	}
 	if err := json.Unmarshal(body, target); err != nil {
-		if looksLikeHTML(body) {
-			return fmt.Errorf("%w: refresh --cookie and --simpleToken", ErrSessionExpired)
+		contentType := strings.ToLower(response.Header.Get("Content-Type"))
+		if !json.Valid(body) && (strings.Contains(contentType, "text/html") || looksLikeHTML(body)) {
+			if response.StatusCode == http.StatusOK {
+				return fmt.Errorf("HTTP 200: portal returned HTML instead of JSON; if the session expired, refresh --cookie and --simpleToken")
+			}
+			return fmt.Errorf("HTTP %d: portal returned HTML instead of JSON", response.StatusCode)
 		}
-		return err
+		return fmt.Errorf("HTTP %d: %w", response.StatusCode, err)
 	}
 
 	return nil
-}
-
-func looksLikeExpiredSession(response *http.Response, body []byte) bool {
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return true
-	}
-
-	contentType := strings.ToLower(response.Header.Get("Content-Type"))
-	return strings.Contains(contentType, "text/html") || looksLikeHTML(body)
 }
 
 func looksLikeHTML(body []byte) bool {

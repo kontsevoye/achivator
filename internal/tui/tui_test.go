@@ -190,6 +190,43 @@ func TestEmployeeModelStoresSearchError(t *testing.T) {
 	}
 }
 
+func TestSendModelSchedulesEachAchievementOnce(t *testing.T) {
+	achievements := make([]parser.Achievement, 30)
+	for i := range achievements {
+		achievements[i].ID = i + 1
+	}
+	var calls []int
+	var model tea.Model = newSendModel(context.Background(), config.Config{}, achievements,
+		func(_ context.Context, _ config.Config, id int) (portalapi.SendResult, error) {
+			calls = append(calls, id)
+			return portalapi.SendResult{StatusCode: 404, Title: "Страница не найдена"}, nil
+		})
+
+	pending := []tea.Cmd{model.Init()}
+	for len(pending) > 0 {
+		cmd := pending[0]
+		pending = pending[1:]
+		switch msg := cmd().(type) {
+		case tea.BatchMsg:
+			pending = append(pending, msg...)
+		default:
+			model, cmd = model.Update(msg)
+			if cmd != nil {
+				pending = append(pending, cmd)
+			}
+		}
+	}
+	if !reflect.DeepEqual(calls, selectedAchievementIDs(achievements)) {
+		t.Fatalf("sent IDs = %v, want each selected ID once", calls)
+	}
+	if !strings.Contains(model.View(), "Done 30/30") {
+		t.Fatal("expected final count of 30/30")
+	}
+	if !strings.Contains(model.View(), "HTTP 404") {
+		t.Fatal("expected HTTP code in the failure log")
+	}
+}
+
 func TestSendModelTracksProgressAndLog(t *testing.T) {
 	model := newSendModel(context.Background(), config.Config{}, []parser.Achievement{
 		{ID: 42, Name: "Helpful"},
